@@ -8,6 +8,10 @@ class WeatherForecastClient {
   static HOURLY_SLOTS = 5;
   static HOURLY_STEP = 3; // hours between slots in the popup's hourly row
   static DAILY_DAYS = 3;
+  // The model often reports drizzle on sunny days with a trace of moisture; below this many mm
+  // in the hour, a wet code is ignored and the sky is judged by cloud cover instead.
+  static TRACE_PRECIP_MM = 0.1;
+  static CLOUDY_PERCENT = 60;
 
   /**
    * WMO weather codes (what Open-Meteo returns) to the condition names the component
@@ -25,8 +29,8 @@ class WeatherForecastClient {
 
   constructor(location) {
     this.location = location;
-    // v3: Open-Meteo data
-    this.cacheKey = `weatherCache:v3:${location}`;
+    // v4: trace precipitation no longer counts as rain
+    this.cacheKey = `weatherCache:v4:${location}`;
     this.placeKey = `weatherPlace:v1:${location}`;
   }
 
@@ -49,8 +53,8 @@ class WeatherForecastClient {
     const coords = `latitude=${place.latitude}&longitude=${place.longitude}`;
     const forecastUrl =
       `https://api.open-meteo.com/v1/forecast?${coords}` +
-      "&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day" +
-      "&hourly=temperature_2m,weather_code,is_day,precipitation_probability" +
+      "&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day,precipitation,cloud_cover" +
+      "&hourly=temperature_2m,weather_code,is_day,precipitation_probability,precipitation,cloud_cover" +
       "&daily=temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max" +
       `&timezone=auto&forecast_days=${WeatherForecastClient.DAILY_DAYS + 1}&timeformat=unixtime&wind_speed_unit=kmh`;
     const airUrl = `https://air-quality-api.open-meteo.com/v1/air-quality?${coords}&current=european_aqi,pm2_5`;
@@ -135,9 +139,27 @@ class WeatherForecastClient {
     return WeatherForecastClient.CONDITIONS.find((c) => c.codes.includes(code)) || WeatherForecastClient.CONDITIONS[1];
   }
 
+  /**
+   * Like conditionOf, but a drizzle/rain code with only a trace of precipitation counts as
+   * clear or cloudy (by cloud cover), so a sunny sky with 0.03 mm doesn't show a rain cloud.
+   * Missing precipitation data keeps the code as is.
+   */
+  observedCondition(code, precipitation, cloudCover) {
+    const result = this.conditionOf(code);
+    const wet = result.condition === "drizzle" || result.condition === "rain";
+    if (!wet || precipitation === null || precipitation === undefined) return result;
+    if (precipitation >= WeatherForecastClient.TRACE_PRECIP_MM) return result;
+    const cloudy = (cloudCover ?? 100) >= WeatherForecastClient.CLOUDY_PERCENT;
+    return WeatherForecastClient.CONDITIONS[cloudy ? 1 : 0];
+  }
+
   parseCurrent(data) {
     const { current, daily } = data;
-    const { condition, description } = this.conditionOf(current.weather_code);
+    const { condition, description } = this.observedCondition(
+      current.weather_code,
+      current.precipitation,
+      current.cloud_cover,
+    );
     return {
       temperature: Math.round(current.temperature_2m),
       feelsLike: Math.round(current.apparent_temperature),
@@ -164,13 +186,13 @@ class WeatherForecastClient {
   /** The next few hours, every HOURLY_STEP hours. */
   parseHourly(data) {
     if (!data.hourly?.time) return [];
-    const { time, temperature_2m, weather_code, is_day } = data.hourly;
+    const { time, temperature_2m, weather_code, is_day, precipitation, cloud_cover } = data.hourly;
     const slots = [];
     for (let i = this.nextHourIndex(data); i < time.length && slots.length < WeatherForecastClient.HOURLY_SLOTS; i += WeatherForecastClient.HOURLY_STEP) {
       slots.push({
         time: time[i] * 1000,
         temperature: Math.round(temperature_2m[i]),
-        condition: this.conditionOf(weather_code[i]).condition,
+        condition: this.observedCondition(weather_code[i], precipitation?.[i], cloud_cover?.[i]).condition,
         isDay: is_day[i] === 1,
       });
     }
