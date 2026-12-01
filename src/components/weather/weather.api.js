@@ -2,16 +2,25 @@
  * Open-Meteo client: current conditions, the next few hours, a 3-day outlook and air quality.
  * No API key needed. The city name is geocoded once and the coordinates are kept in localStorage;
  * weather results are cached so new tabs render instantly.
+ *
+ * With a weather station (an airport ICAO code like "SKBO") the current conditions come from its
+ * latest METAR report instead of the model, via Iowa State's mirror (CORS-enabled, no key). The
+ * forecast models can't time Bogotá's showers, so a real observation beats any of them for "now".
+ * A missing or stale report falls back to the model.
  */
 class WeatherForecastClient {
   static CACHE_TTL_MS = 10 * 60 * 1000;
   static HOURLY_SLOTS = 5;
   static HOURLY_STEP = 3; // hours between slots in the popup's hourly row
   static DAILY_DAYS = 3;
-  // The model often reports drizzle on sunny days with a trace of moisture; below this many mm
-  // in the hour, a wet code is ignored and the sky is judged by cloud cover instead.
-  static TRACE_PRECIP_MM = 0.1;
+  // Hourly rain from the model is mostly noise here: over November 2026 in Bogotá it showed rain
+  // for 107 daytime hours against 13 actually wet ones at the airport (METAR SKBO). Below this
+  // rate a wet code is ignored and the sky is judged by cloud cover instead; the rain-chance
+  // figure still reports the risk.
+  static RAIN_MIN_MM_PER_HOUR = 0.5;
   static CLOUDY_PERCENT = 60;
+  // METARs come hourly (plus extra reports when the weather changes); older than this, use the model.
+  static OBS_MAX_AGE_MS = 90 * 60 * 1000;
 
   /**
    * WMO weather codes (what Open-Meteo returns) to the condition names the component
@@ -27,11 +36,13 @@ class WeatherForecastClient {
     { codes: [95, 96, 99], condition: "thunderstorm", description: "thunderstorm" },
   ];
 
-  constructor(location) {
+  constructor(location, station = null) {
     this.location = location;
-    // v4: trace precipitation no longer counts as rain
-    this.cacheKey = `weatherCache:v4:${location}`;
-    this.placeKey = `weatherPlace:v1:${location}`;
+    this.station = station ? String(station).trim().toUpperCase() : null;
+    // v6: current conditions can come from a station observation (source/observedAt fields)
+    this.cacheKey = `weatherCache:v6:${location}:${this.station || ""}`;
+    // v2: also keeps the country code (the station lookup needs it)
+    this.placeKey = `weatherPlace:v2:${location}`;
   }
 
   /**
@@ -59,7 +70,11 @@ class WeatherForecastClient {
       `&timezone=auto&forecast_days=${WeatherForecastClient.DAILY_DAYS + 1}&timeformat=unixtime&wind_speed_unit=kmh`;
     const airUrl = `https://air-quality-api.open-meteo.com/v1/air-quality?${coords}&current=european_aqi,pm2_5`;
 
-    const [forecast, air] = await Promise.all([this.fetchJson(forecastUrl), this.fetchJson(airUrl)]);
+    const [forecast, air, observation] = await Promise.all([
+      this.fetchJson(forecastUrl),
+      this.fetchJson(airUrl),
+      this.fetchObservation(place.country),
+    ]);
 
     if (forecast.error) {
       console.warn(window.i18n?.t("weather.api_error") || "Weather API returned an error:", forecast.message);
@@ -67,7 +82,7 @@ class WeatherForecastClient {
     }
 
     const weather = {
-      ...this.parseCurrent(forecast),
+      ...this.withObservation(this.parseCurrent(forecast), observation),
       // A missing hourly/daily block or a failed air-quality call shouldn't hide the current weather;
       // the popup just skips those rows.
       hourly: this.parseHourly(forecast),
@@ -104,7 +119,7 @@ class WeatherForecastClient {
     const match = country ? results.find((r) => r.country_code?.toLowerCase() === country.toLowerCase()) : results[0];
     if (!match) return { error: true, status: 404, message: this.describeError(404) };
 
-    const place = { latitude: match.latitude, longitude: match.longitude };
+    const place = { latitude: match.latitude, longitude: match.longitude, country: match.country_code };
     try {
       localStorage.setItem(this.placeKey, JSON.stringify(place));
     } catch {
@@ -140,17 +155,116 @@ class WeatherForecastClient {
   }
 
   /**
-   * Like conditionOf, but a drizzle/rain code with only a trace of precipitation counts as
-   * clear or cloudy (by cloud cover), so a sunny sky with 0.03 mm doesn't show a rain cloud.
-   * Missing precipitation data keeps the code as is.
+   * Like conditionOf, but a drizzle/rain code with only light precipitation counts as clear or
+   * cloudy (by cloud cover), so a sunny sky with a fraction of a millimetre doesn't show a rain
+   * cloud. `precipitation` is the amount over `intervalSeconds` (an hour for hourly data, 15
+   * minutes for current conditions). Missing precipitation data keeps the code as is.
    */
-  observedCondition(code, precipitation, cloudCover) {
+  observedCondition(code, precipitation, cloudCover, intervalSeconds = 3600) {
     const result = this.conditionOf(code);
     const wet = result.condition === "drizzle" || result.condition === "rain";
     if (!wet || precipitation === null || precipitation === undefined) return result;
-    if (precipitation >= WeatherForecastClient.TRACE_PRECIP_MM) return result;
+    const perHour = precipitation * (3600 / (intervalSeconds || 3600));
+    if (perHour >= WeatherForecastClient.RAIN_MIN_MM_PER_HOUR) return result;
     const cloudy = (cloudCover ?? 100) >= WeatherForecastClient.CLOUDY_PERCENT;
     return WeatherForecastClient.CONDITIONS[cloudy ? 1 : 0];
+  }
+
+  /**
+   * Latest METAR for the configured station, or null (no station, request failed, unknown
+   * station, or too old). Iowa State groups stations by country, e.g. network CO__ASOS.
+   */
+  async fetchObservation(country) {
+    if (!this.station || !country) return null;
+    const url =
+      "https://mesonet.agron.iastate.edu/json/current.py" +
+      `?station=${encodeURIComponent(this.station)}&network=${encodeURIComponent(country.toUpperCase())}__ASOS`;
+    const data = await this.fetchJson(url);
+    if (data.error) {
+      console.warn(`Weather station ${this.station} unavailable, using the forecast model:`, data.message);
+      return null;
+    }
+    return this.parseObservation(data.last_ob); // An unknown station answers {}
+  }
+
+  parseObservation(ob) {
+    const observedAt = Date.parse(ob?.utc_valid);
+    const tempF = ob?.["airtemp[F]"];
+    if (!observedAt || tempF === null || tempF === undefined) return null;
+    if (Date.now() - observedAt > WeatherForecastClient.OBS_MAX_AGE_MS) return null;
+
+    const toC = (f) => ((f - 32) * 5) / 9;
+    const temp = toC(tempF);
+    const dewF = ob["dewpointtemp[F]"];
+    const feelsF = ob["feelslike[F]"];
+    const windKt = ob["windspeed[kt]"];
+    const missing = (v) => v === null || v === undefined;
+    return {
+      observedAt,
+      temperature: Math.round(temp),
+      feelsLike: missing(feelsF) ? null : Math.round(toC(feelsF)),
+      humidity: missing(dewF) ? null : this.relativeHumidity(temp, toC(dewF)),
+      windKmh: missing(windKt) ? null : Math.round(windKt * 1.852),
+      condition: this.metarCondition(ob.presentwx, ob["skycover[code]"], ob.raw),
+    };
+  }
+
+  /** Relative humidity (%) from temperature and dew point in °C (Magnus formula). */
+  relativeHumidity(temp, dew) {
+    const magnus = (t) => Math.exp((17.625 * t) / (243.04 + t));
+    return Math.max(0, Math.min(100, Math.round((100 * magnus(dew)) / magnus(temp))));
+  }
+
+  /**
+   * METAR present weather and sky cover to a condition name, or null when the report has neither.
+   * Weather only "in the vicinity" (VC...) doesn't count: it isn't happening at the station.
+   */
+  metarCondition(presentWx, skyCover, raw) {
+    const wx = (presentWx || []).filter((w) => w && !w.startsWith("VC"));
+    const has = (re) => wx.some((w) => re.test(w));
+    if (has(/TS/)) return "thunderstorm";
+    if (has(/SN|SG|PL/)) return "snow";
+    if (has(/RA|SH|GR|GS|UP/)) return "rain";
+    if (has(/DZ/)) return "drizzle";
+    if (has(/FC/)) return "tornado";
+    if (has(/SQ/)) return "squall";
+    if (has(/FG/)) return "fog";
+    if (has(/BR/)) return "mist";
+    if (has(/HZ/)) return "haze";
+    if (has(/FU/)) return "smoke";
+    if (has(/VA/)) return "ash";
+    if (has(/DU/)) return "dust";
+    if (has(/SA/)) return "sand";
+
+    // BKN (5-7 oktas) and up is cloudy, in line with CLOUDY_PERCENT
+    const layers = (skyCover || []).filter(Boolean);
+    if (layers.some((c) => ["BKN", "OVC", "VV"].includes(c))) return "clouds";
+    if (layers.length || /CAVOK/.test(raw || "")) return "clear";
+    return null;
+  }
+
+  /**
+   * Overlays a station observation on the model's current conditions. Fields the report lacks
+   * keep the model's value; today's high/low stretch to include the observed temperature.
+   */
+  withObservation(current, observation) {
+    if (!observation) return { ...current, source: "model", station: this.station };
+    const pick = (key) => observation[key] ?? current[key];
+    const condition = pick("condition");
+    return {
+      ...current,
+      temperature: observation.temperature,
+      feelsLike: pick("feelsLike"),
+      humidity: pick("humidity"),
+      windKmh: pick("windKmh"),
+      condition,
+      description: condition === current.condition ? current.description : condition,
+      tempMax: Math.max(current.tempMax, observation.temperature),
+      tempMin: Math.min(current.tempMin, observation.temperature),
+      source: "station",
+      station: this.station,
+      observedAt: observation.observedAt,
+    };
   }
 
   parseCurrent(data) {
@@ -159,6 +273,7 @@ class WeatherForecastClient {
       current.weather_code,
       current.precipitation,
       current.cloud_cover,
+      current.interval, // current values cover the last 15 minutes, not an hour
     );
     return {
       temperature: Math.round(current.temperature_2m),
@@ -202,7 +317,8 @@ class WeatherForecastClient {
   /**
    * The next few days (today is skipped: the popup already shows it).
    * The icon comes from the midday hour rather than the daily code, which reports the day's
-   * worst weather and would show rain for any afternoon shower.
+   * worst weather and would show rain for any afternoon shower; light rain is filtered the same
+   * way as the current and hourly icons.
    */
   parseDaily(data) {
     if (!data.daily?.time || !data.hourly?.time) return [];
@@ -216,7 +332,14 @@ class WeatherForecastClient {
         weekday: new Date((dayStart + offset) * 1000).getUTCDay(),
         tempMin: Math.round(daily.temperature_2m_min[i]),
         tempMax: Math.round(daily.temperature_2m_max[i]),
-        condition: this.conditionOf(middayIndex === -1 ? null : hourly.weather_code[middayIndex]).condition,
+        condition:
+          middayIndex === -1
+            ? this.conditionOf(null).condition
+            : this.observedCondition(
+                hourly.weather_code[middayIndex],
+                hourly.precipitation?.[middayIndex],
+                hourly.cloud_cover?.[middayIndex],
+              ).condition,
         rainChance: daily.precipitation_probability_max[i] ?? 0,
       };
     });

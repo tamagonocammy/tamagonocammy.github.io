@@ -94,7 +94,7 @@ full setup guide: [AI_SETUP.md](AI_SETUP.md)
 
 ## ˗ˏˋ ★ weather — reading the sky ˎˊ˗
 
-weather comes from [open-meteo](https://open-meteo.com) — free, no api key, no signup, it just works ☀️ set your city in `userconfig.js` (`temperature.location`). if your city shares a name with somewhere else, add the country code, like `"Bogota, CO"` — otherwise the biggest one wins.
+weather comes from [open-meteo](https://open-meteo.com) — free, no api key, no signup, it just works ☀️ set your city in `userconfig.js` (`temperature.location`). if your city shares a name with somewhere else, add the country code, like `"Bogota, CO"` — otherwise the biggest one wins. want "now" to be what's actually happening instead of a model's guess? add `station` with a nearby airport code (`"SKBO"`) and it reads that airport's live reports 🛫
 
 full setup guide: [WEATHER_SETUP.md](WEATHER_SETUP.md)
 

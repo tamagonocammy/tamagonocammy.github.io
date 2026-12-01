@@ -124,6 +124,8 @@ const translations = {
         sunset: "Atardecer",
         rain_chance: "Probabilidad de lluvia",
         air_quality: "Calidad del aire",
+        observed_at: "Medido en",
+        model_forecast: "Pronóstico del modelo",
       },
       air: { 1: "Buena", 2: "Aceptable", 3: "Moderada", 4: "Mala", 5: "Muy mala" },
       errors: {
@@ -301,6 +303,8 @@ const translations = {
         sunset: "Sunset",
         rain_chance: "Chance of rain",
         air_quality: "Air quality",
+        observed_at: "Measured at",
+        model_forecast: "Model forecast",
       },
       air: { 1: "Good", 2: "Fair", 3: "Moderate", 4: "Poor", 5: "Very poor" },
       errors: {
@@ -475,6 +479,8 @@ const translations = {
         sunset: "Sunsubiro",
         rain_chance: "Pluvprobablo",
         air_quality: "Aerkvalito",
+        observed_at: "Mezurita ĉe",
+        model_forecast: "Modela prognozo",
       },
       air: { 1: "Bona", 2: "Akceptebla", 3: "Modera", 4: "Malbona", 5: "Tre malbona" },
       errors: {

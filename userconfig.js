@@ -47,6 +47,9 @@ const default_config = {
   temperature: {
     location: "Bogota",
     scale: "C",
+    // Optional: an airport's ICAO code. "Now" then shows its latest real observation (METAR)
+    // instead of the forecast model, falling back to the model if the report is missing or old.
+    station: "SKBO",
   },
 
   // Clock Widget Configuration

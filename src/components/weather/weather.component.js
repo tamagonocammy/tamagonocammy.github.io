@@ -29,6 +29,7 @@ class Weather extends Component {
     rainDetail: ".weather-detail-rain",
     air: ".weather-air",
     airDetail: ".weather-detail-air",
+    source: ".weather-popup-source",
   };
 
   /** Air quality index (1-5) to palette color. */
@@ -70,7 +71,7 @@ class Weather extends Component {
   setDependencies() {
     this.location = CONFIG.temperature.location;
     this.temperatureScale = CONFIG.temperature.scale;
-    this.weatherForecast = new WeatherForecastClient(this.location);
+    this.weatherForecast = new WeatherForecastClient(this.location, CONFIG.temperature.station);
   }
 
   setEvents() {
@@ -433,6 +434,15 @@ class Weather extends Component {
           color: ${CONFIG.palette.text};
       }
 
+      .weather-popup-source {
+          font: 400 7pt 'Lato', sans-serif;
+          color: ${CONFIG.palette.subtext0};
+      }
+
+      .weather-popup-source:empty {
+          display: none;
+      }
+
       .weather-popup-toggle {
           background: none;
           border: 1px solid ${CONFIG.palette.mauve};
@@ -489,6 +499,7 @@ class Weather extends Component {
             <div class="weather-popup-meta">
               <span class="weather-popup-location-label">${t('weather.popup.location', 'Location')}</span>
               <span class="weather-popup-location-value">${this.location}</span>
+              <span class="weather-popup-source"></span>
             </div>
             <button class="weather-popup-toggle">${t('weather.popup.toggle_scale', '°C / °F')}</button>
           </div>
@@ -576,6 +587,7 @@ class Weather extends Component {
     this.refs.popupCondition.textContent = unavailable;
     this.refs.popupFeels.textContent = error.message || "";
     this.refs.popupDetails.hidden = true;
+    this.refs.source.textContent = "";
     this.refs.hourly.innerHTML = "";
     this.refs.daily.innerHTML = "";
   }
@@ -610,6 +622,7 @@ class Weather extends Component {
     this.refs.popupTemp.textContent = this.convertScale(w.temperature);
     this.refs.popupScale.textContent = `°${this.temperatureScale}`;
     this.refs.popupCondition.textContent = displayCondition;
+    this.refs.source.textContent = this.sourceLabel();
 
     // Older cached entries may predate the detail fields; only show what we have.
     if (w.feelsLike === undefined) return;
@@ -669,6 +682,18 @@ class Weather extends Component {
           </div>`;
       })
       .join("");
+  }
+
+  /**
+   * Where "now" comes from: the station's report and its time, or the model when a station is
+   * configured but had no fresh report. Empty when no station is configured.
+   */
+  sourceLabel() {
+    const w = this.weather;
+    const t = (key, fallback) => window.i18n?.t(key) || fallback;
+    if (w.source === "station") return `${t('weather.popup.observed_at', 'Measured at')} ${w.station} · ${this.formatTime(w.observedAt)}`;
+    if (w.station) return t('weather.popup.model_forecast', 'Model forecast');
+    return "";
   }
 
   /**
